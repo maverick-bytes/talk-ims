@@ -1,0 +1,50 @@
+# Copy this file to config.ini. For most lines only the [talk] section needs filling in.
+# A setting that is empty or "auto" is detected, or left the way Talk has it.
+
+[provider]
+# SIP proxy of the provider. "auto" asks the DNS servers of the VoIP WAN.
+# With several addresses, the first one is used to register.
+proxy_ip = auto
+# SIP domain, if it is not the realm of the trunk in Talk.
+realm =
+# Name of the trunk in Talk, if there is more than one.
+trunk =
+# Network of the provider's voice servers, for example 172.16.0.0/12.
+ims_network = auto
+# udp or tcp
+transport =
+# Only needed if the DHCP lease of the VoIP WAN does not contain them.
+dns_servers =
+search_domain =
+
+[network]
+# Interface names on the gateway. The Internet WAN is only detected if it uses PPPoE. Otherwise,
+# run "ip route get 1.1.1.1" on the gateway and enter the name that follows "dev".
+wan_interface = auto
+voip_interface = auto
+
+[talk]
+# Your country, for example US or DE. Set this if Talk's call log shows
+# national numbers with the wrong country code.
+dialing_country =
+# Who gets the phone number: a group, so that everybody in it rings, or a single extension.
+group =
+extension =
+# Which number that is, if the trunk has several.
+phone_number =
+
+[audio]
+# Codecs for phones and for the provider, in order of preference. G722 is HD voice, PCMA and PCMU
+# are for phones and providers without it. Empty leaves Talk's own list, which has no HD.
+# OPUS can be added as a second HD codec: G722,OPUS,PCMA,PCMU. Take it out again if calls get stuck,
+# because not every provider can handle the offer.
+codecs = G722,PCMA,PCMU
+# Calls over the provider's line start without HD, even if the provider has it. This asks the provider
+# for the HD codecs above right after a call is answered. If it refuses, the call just goes on.
+hd_line = yes
+
+[shortcodes]
+# Send short numbers such as 123 straight to the provider. Talk refuses to dial them.
+enabled = yes
+# What counts as a short number, as a regular expression: 2 to 6 digits, not starting with 0.
+pattern = [1-9][0-9]{1,5}
