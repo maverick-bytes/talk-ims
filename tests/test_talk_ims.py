@@ -294,9 +294,9 @@ class ShortCodeTest(unittest.TestCase):
         self.assertFalse(talk_ims.is_short_code(self.fields("123"), 200, self.NO_ROUTE, None))
 
     def test_dialplan(self):
-        xml = talk_ims.short_code_dialplan(self.fields("*123#"), "My line.1", "PCMA")
+        xml = talk_ims.short_code_dialplan(self.fields("*123#"), "Myline.1", "PCMA")
         self.assertIn('context name="phones"', xml)
-        self.assertIn('data="sofia/gateway/My line.1/*123#"', xml)
+        self.assertIn('data="sofia/gateway/Myline.1/*123#"', xml)
         self.assertIn('application="export" data="absolute_codec_string=PCMA"', xml)
 
 
@@ -389,9 +389,9 @@ class LineSwitcherTest(PatchedTest):
         self.patch(fs_cli=self.fs_cli, save_state=mock.Mock(), log=mock.Mock(),
                    time=mock.Mock(monotonic=lambda: self.now, sleep=lambda seconds: None))
         self.switcher = talk_ims.LineSwitcher(
-            {"hd_line": True, "codecs": "G722,OPUS,PCMA", "gateway": "My line.1", "proxies": ["172.20.0.1"]})
+            {"hd_line": True, "codecs": "G722,OPUS,PCMA", "gateway": "Myline.1", "proxies": ["172.20.0.1"]})
 
-    def connect(self, phone, gateway="My line.1", number="2025550123", state="ACTIVE"):
+    def connect(self, phone, gateway="Myline.1", number="2025550123", state="ACTIVE"):
         self.now += 100
         common = {"callstate": state, "call_uuid": "phone%d" % self.now}
         self.sides = {
@@ -541,6 +541,65 @@ class LineSwitcherTest(PatchedTest):
         self.assertFalse(self.switcher.state["hd_line"])
 
 
+class GatewayTest(PatchedTest):
+    def setUp(self):
+        self.gateways = ["192.0.2.129", "192.0.2.128", "Myline.1", "Talk"]
+        self.patch(fs_cli=self.fs_cli, log=mock.Mock())
+
+    def fs_cli(self, command):
+        """FreeSWITCH's list, in which short names are moved to the right, and its command to remove one."""
+        if command == "sofia status gateway":
+            rows = ["Profile::Gateway-Name"] + ["external_talk::" + name for name in self.gateways]
+            return "".join("%25s\tsip:x\tNOREG\t  0.00\t0/0\t0/0\n" % row for row in rows)
+        *words, name = command.split()
+        self.assertEqual(words, ["sofia", "profile", "external_talk", "killgw"])
+        self.gateways.remove(name)
+        return "+OK gateway marked for deletion.\n"
+
+    def test_name_of_a_trunk(self):
+        self.gateways += ["Phone.21", "Phone.2.12025550100"]
+        for trunk, name, gateway in (
+            (1, "My line", "Myline.1"),
+            (2, "Phone", "Phone.2.12025550100"),
+            (3, "Fiber-Phone (new)/old_1", "FiberPhonenewold1.3"),
+        ):
+            self.assertEqual(talk_ims.find_gateway(trunk, name), gateway)
+
+    def test_which_ones_are_unused(self):
+        talk = sample_talk()
+        self.assertEqual(talk_ims.unused_gateways(talk), ["192.0.2.129", "192.0.2.128", "Talk"])
+        self.gateways.append("10.20.30.4")
+        self.assertIn("10.20.30.4", talk_ims.unused_gateways(talk))
+        talk[("trunk", 4, "name")] = "10.20.30"  # a peculiar name, but a trunk of the user
+        self.assertNotIn("10.20.30.4", talk_ims.unused_gateways(talk))
+        talk[("config", "gateway_proxy")] = "example.pstn.example.net"
+        self.assertEqual(talk_ims.unused_gateways(talk), [])
+
+    def test_guard_removes_them(self):
+        state = {"remove_gateways": False}
+        self.patch(installed_state=lambda: state, read_talk=sample_talk)
+        guard = talk_ims.SettingsGuard()
+        guard.check_trunk = guard.check_freeswitch = mock.Mock()
+        guard.check()
+        self.assertEqual(len(self.gateways), 4)
+        state["remove_gateways"] = True
+        for _ in range(2):
+            guard.check()
+            self.assertEqual(self.gateways, ["Myline.1"])
+        talk_ims.log.assert_called_once_with("unused gateways removed: 192.0.2.129, 192.0.2.128, Talk")
+
+
+class VersionTest(unittest.TestCase):
+    def test_installed_version(self):
+        other = ", but this copy of the script is " + talk_ims.VERSION
+        for state, shown in (
+            ({"version": talk_ims.VERSION}, talk_ims.VERSION),
+            ({"version": "9.9.9"}, "9.9.9" + other),
+            ({}, "1.0.0" + other),
+        ):
+            self.assertEqual(talk_ims.installed_version(state), shown)
+
+
 class UnlockTest(PatchedTest):
     def setUp(self):
         self.answers = {"setup_complete": "", "owner_sso_id": ""}
@@ -578,7 +637,7 @@ class ServiceTest(PatchedTest):
         "wan": "ppp0",
         "voip": "eth0.20",
         "network": "172.16.0.0/12",
-        "gateway": "My line.1",
+        "gateway": "Myline.1",
         "pattern": "1..",
         "g722": True,
     }

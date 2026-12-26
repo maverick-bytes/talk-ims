@@ -42,7 +42,6 @@ $ErrorActionPreference = "Stop"
 $config = Join-Path $PSScriptRoot "config.ini"
 $installing = $Action -in "check", "install"
 
-# The files travel inside the command itself. Compressed, they stay below the length limit.
 function Get-CopyStep([string]$Path) {
     $bytes = [IO.File]::ReadAllBytes($Path)
     $buffer = New-Object IO.MemoryStream
@@ -75,7 +74,11 @@ if ($installing -and $IgnoreMacCheck) {
 }
 $steps = @('d=$(mktemp -d) && cd $d || exit 1', 'trap ''rm -rf $d'' EXIT')
 $steps += $files | Where-Object { Test-Path $_ } | ForEach-Object { Get-CopyStep $_ }
-$steps += $command
+$steps += "$command < /dev/null"
 
-ssh "$User@$Router" ($steps -join "; ")
+# The files would be too long for a command line, so the shell on the gateway gets it all as its input.
+# Because of the braces it only starts when everything has arrived, and the # keeps the line break that
+# PowerShell adds out of the way.
+$OutputEncoding = [Text.Encoding]::ASCII
+"{ $($steps -join '; '); } #" | ssh "$User@$Router" sh
 exit $LASTEXITCODE

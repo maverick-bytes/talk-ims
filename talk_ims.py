@@ -25,6 +25,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 from xml.sax.saxutils import quoteattr
 
+VERSION = "1.1.0"
+
 HOME = "/data/talk-ims"
 STATE_PATH = HOME + "/state.json"
 SCRIPT_PATH = HOME + "/talk_ims.py"
@@ -87,7 +89,13 @@ DEFAULTS = {
         "search_domain": "",
     },
     "network": {"wan_interface": "auto", "voip_interface": "auto"},
-    "talk": {"dialing_country": "", "extension": "", "group": "", "phone_number": ""},
+    "talk": {
+        "dialing_country": "",
+        "extension": "",
+        "group": "",
+        "phone_number": "",
+        "remove_unused_gateways": "yes",
+    },
     "audio": {"codecs": "G722,PCMA,PCMU", "hd_line": "yes"},
     "shortcodes": {"enabled": "yes", "pattern": "[1-9][0-9]{1,5}"},
 }
@@ -160,6 +168,7 @@ class Settings:
         self.extension = get("talk.extension", r"[0-9]+", "an extension such as 0001")
         self.group = get("talk.group")
         self.phone_number = get("talk.phone_number", r"[0-9+ ().-]+", "a phone number")
+        self.remove_gateways = get_flag("talk.remove_unused_gateways")
         self.codecs = [codec.upper().replace(".", "") for codec in split_list(get("audio.codecs"))]
         self.pattern = get("shortcodes.pattern") or DEFAULTS["shortcodes"]["pattern"]
 
@@ -232,7 +241,7 @@ select json_agg(json_build_array(path, value)) from (
     select json_build_array('number', did), to_jsonb(sip_gateway) from did_number
     union all
     select json_build_array('config', key), value from config, jsonb_each(data)
-        where key in ('install_region', 'dialing_country', 'audio_codec_list')
+        where key in ('install_region', 'dialing_country', 'audio_codec_list', 'gateway_proxy')
     union all
     select json_build_array('user', id, key), value from "user", jsonb_each(
         jsonb_build_object('ext', ext, 'did', did, 'outbound_caller_id', outbound_caller_id))
@@ -635,13 +644,33 @@ def discover_proxies(settings, links, realm):
     return found
 
 
-def gateway_name(trunk):
-    """FreeSWITCH's name for a Talk trunk, normally the trunk's name with ".1" after it."""
-    for line in fs_cli("sofia status gateway").splitlines():
-        profile, _, name = line.split("\t")[0].partition("::")
-        if profile == TRUNK_PROFILE and re.fullmatch(re.escape(trunk) + r"(\.\d+)?", name):
-            return name
-    return trunk + ".1"
+def gateways():
+    """The names of the trunks FreeSWITCH has, which it calls gateways."""
+    return re.findall(r"^\s*%s::(\S+)" % TRUNK_PROFILE, fs_cli("sofia status gateway"), re.MULTILINE)
+
+
+def gateway_name(trunk, name):
+    """What Talk calls a trunk in FreeSWITCH: its name, without some characters, and its ID."""
+    return re.sub(r"[ /_()-]", "", "%s.%d" % (name, trunk))
+
+
+def find_gateway(trunk, name):
+    """The gateway of a trunk. With some providers, its name goes on with a phone number or username."""
+    expected = gateway_name(trunk, name)
+    return next((gateway for gateway in gateways() if (gateway + ".").startswith(expected + ".")), expected)
+
+
+def unused_gateways(talk):
+    """The gateways of Ubiquiti's own phone service, as long as Talk is not signed up for it.
+
+    Talk adds them all the same, one called "Talk" and some named after addresses of Twilio. Nothing
+    can go through them, but FreeSWITCH pings each one every 25 seconds and logs that it failed.
+    """
+    if talk.get(("config", "gateway_proxy")):
+        return []
+    trunks = [gateway_name(path[1], value) for path, value in talk.items()
+              if path[0] == "trunk" and path[2] == "name"]
+    return [name for name in gateways() if re.fullmatch(r"Talk|\d+(\.\d+){3}", name) and name not in trunks]
 
 
 def gateway_state(gateway):
@@ -1017,19 +1046,23 @@ class LineSwitcher:
 
 
 class SettingsGuard:
-    """Puts back what Talk resets: the trunk when it is saved in Talk, FreeSWITCH's files after an update."""
+    """Puts back what Talk resets: the trunk when it is saved in Talk, FreeSWITCH's files after an update.
+
+    It also removes the unused gateways, which return whenever FreeSWITCH reads its settings.
+    """
 
     def __init__(self):
         self.silent = 0
         self.next_try = 0
 
     def check(self):
-        state = installed_state()
-        self.check_trunk(state)
+        state, talk = installed_state(), read_talk()
+        self.check_trunk(state, talk)
+        if state["remove_gateways"]:
+            self.check_gateways(talk)
         self.check_freeswitch(state)
 
-    def check_trunk(self, state):
-        talk = read_talk()
+    def check_trunk(self, state, talk):
         if any(path[:2] + ("name",) not in talk for path in state["guarded"]):
             return
         lost = changes_between(talk, {**talk, **state["guarded"]})
@@ -1037,6 +1070,13 @@ class SettingsGuard:
             write_talk(lost)
             log("trunk settings restored")
             register_again(state["gateway"], stale=True)
+
+    def check_gateways(self, talk):
+        unused = unused_gateways(talk)
+        for name in unused:
+            fs_cli("sofia profile %s killgw %s" % (TRUNK_PROFILE, name))
+        if unused:
+            log("unused gateways removed: %s" % ", ".join(unused))
 
     def check_freeswitch(self, state):
         source, answering = dialplan_source(), helper_answers()
@@ -1204,9 +1244,10 @@ def make_plan(settings, ignore_mac_check):
 
     writes = changes_between(current, target)
     state = {
+        "version": VERSION,
         "installed": time.strftime("%Y-%m-%d %H:%M"),
         "trunk": name,
-        "gateway": gateway_name(name),
+        "gateway": find_gateway(trunk, name),
         "proxies": list(proxies),
         "network": network,
         "wan": links.wan,
@@ -1215,10 +1256,14 @@ def make_plan(settings, ignore_mac_check):
         "codecs": ",".join(settings.codecs),
         "g722": "G722" in settings.codecs,
         "hd_line": settings.hd_line,
+        "remove_gateways": settings.remove_gateways,
         "guarded": guarded,
         "changes": changes_between(clean, target),
     }
     summary = [describe(target, *change) for change in writes]
+    unused = unused_gateways(current) if settings.remove_gateways else []
+    if unused:
+        summary.append("unused gateways: %d -> none" % len(unused))
     module = find_g722_module()
     return Plan(links, proxies, state, writes, summary, module, g722_problem(module) if state["g722"] else "")
 
@@ -1345,16 +1390,27 @@ def hd_voice(state):
     return "; ".join(filter(None, ("only between your own phones", state.get("hd_line_note"))))
 
 
+def installed_version(state):
+    """The version on the gateway. The script that shows it is often another copy, sent by deploy.ps1."""
+    version = state.get("version", "1.0.0")
+    return version if version == VERSION else "%s, but this copy of the script is %s" % (version, VERSION)
+
+
 def cmd_status(args):
     state = installed_state()
     links = find_links(state["wan"], state["voip"])
     registration = gateway_state(state["gateway"])
     twins = shared_mac(links.voip)
     source = dialplan_source()
+    try:
+        unused = len(unused_gateways(read_talk())) or "none"
+    except SetupError:
+        unused = "unknown, Talk's database does not answer"
     services = {name: output("systemctl", "is-active", name).strip() or "unknown" for name in SERVICES}
     if not state["pattern"]:
         del services["talk-ims-shortcode"]
     print_table([
+        ("Version", installed_version(state)),
         ("Installed", state["installed"]),
         ("Trunk", "%s, %s" % (state["trunk"], "registered" if registration == "REGED" else
                               "not registered (%s)" % registration)),
@@ -1366,6 +1422,7 @@ def cmd_status(args):
         ("Codecs", state["codecs"].replace(",", ", ") or "the way Talk has them"),
         ("HD voice", hd_voice(state)),
         ("Short codes", "off" if not state["pattern"] else "on" if source == "helper" else "not active"),
+        ("Unused gateways", unused),
         ("Services", ", ".join("%s %s" % item for item in services.items())),
     ])
 

@@ -13,6 +13,7 @@ talk-ims lifts these limits. It lets you use Talk with a local account, in any c
 - [x] Connects your ISP's IMS line to Talk, by finding the SIP proxy and sending the calls through the voice VLAN
 - [x] Unlocks HD voice with G.722 as the default codec and Opus as an option, for your phones and for the ISP's line
 - [x] Dials the short numbers that Talk refuses, such as local emergency and customer service numbers
+- [x] Keeps FreeSWITCH's log short by removing gateways that only Ubiquiti's own phone service needs
 - [x] Keeps working after reboots, new IP addresses, edits to the trunk in Talk, and Talk updates
 - [x] Shows every change before making it, and puts Talk's settings back when you uninstall it
 - [x] Never reads or stores your SIP password
@@ -48,7 +49,7 @@ ssh root@192.168.1.1 python3 /tmp/talk_ims.py check
 | `unlock` | Open Talk without its setup and without a Ubiquiti account |
 | `check` | Show what `install` would do |
 | `install` | Install, or apply a changed `config.ini` |
-| `status` | Show the state of the trunk, the routing and the services |
+| `status` | Show the installed version and the state of the trunk, the routing and the services |
 | `discover` | Look for the ISP's proxy |
 | `proxy` | Print the proxy addresses in use |
 | `uninstall` | Remove everything and restore Talk's settings |
@@ -118,11 +119,14 @@ Changes in Talk:
   trunk from-domain: none -> voice.example.net
   trunk outbound-proxy: none -> 172.20.0.1
   trunk register-proxy: none -> 172.20.0.1
+  unused gateways: 5 -> none
 
 FreeSWITCH has to restart. Phones are offline for up to a minute.
 ```
 
 If that looks right, run `install`. It takes a minute or two and ends with a status report, in which the trunk should be listed as registered. If somebody is on a call, it stops and asks you to try again later.
+
+To update later, replace the files with those of the new version, keep your `config.ini`, and run `install` again. `status` shows which version is on the gateway.
 
 ### 5. Set up your phones
 
@@ -135,6 +139,7 @@ The server is the gateway's LAN address, and the username and password are those
 - `wan_interface`, if your Internet connection doesn't use PPPoE. Only PPPoE is detected.
 - `proxy_ip`, if `check` can't find the ISP's proxy in the DNS of the voice VLAN. Look for a "SIP server" or "outbound proxy" in the voice settings of the ISP's own router.
 - `codecs` and `hd_line`, if you want Opus as well, or no HD at all. The next section explains both.
+- `remove_unused_gateways`, if you want to keep the gateways of Ubiquiti's phone service. They are explained under [How it works](#how-it-works).
 
 Run `install` again after changing `config.ini`, and also after adding people to the group, creating the trunk anew, or moving a connection to another port.
 
@@ -174,10 +179,12 @@ Talk sends from the address of your Internet connection. A routing rule (`ip rul
 Three services keep this working, also after a reboot:
 
 - `talk-ims-watch` updates the rule when your Internet address changes, registers the trunk again when the VoIP WAN gets a new address, and switches calls to HD.
-- `talk-ims-guard` puts back what Talk resets: the trunk settings when somebody saves the trunk in Talk, and FreeSWITCH's configuration after an update.
+- `talk-ims-guard` puts back what Talk resets: the trunk settings when somebody saves the trunk in Talk, and FreeSWITCH's configuration after an update. It also removes unused gateways.
 - `talk-ims-shortcode` makes short numbers work.
 
 Talk refuses to dial numbers it can't turn into international ones, unless it knows them as emergency or service numbers of your country. The short code helper sits between FreeSWITCH and Talk, passes every dialplan request on, and only steps in for short numbers that Talk has no route for. Those go to the ISP exactly as dialed. If you don't need short numbers, set `enabled = no` under `[shortcodes]`.
+
+Talk also adds the gateways of Ubiquiti's own phone service to FreeSWITCH, usually five of them, even if it isn't signed up for that service. Nothing can go through them then, but FreeSWITCH tries to reach each one every 25 seconds and logs that it failed, which can make up most of its log. So talk-ims removes these gateways, which stops the attempts and the log entries in the first place. They come back with `uninstall`, and they are left alone if Talk is signed up. Don't expect this to spare the flash memory of your UniFi gateway, though: those lines only add up to about a megabyte a day.
 
 Two of FreeSWITCH's files in `/etc/freeswitch/autoload_configs` are changed: `xml_curl.conf.xml` sends dialplan requests to the short code helper, and `modules.conf.xml` loads the G.722 module. Everything else is in `/data/talk-ims`: the script, the module, and a `state.json` with the original value of every setting that was changed. `uninstall` writes those values back, except where you have changed something in Talk since, and removes the rest. It leaves the VoIP WAN and the trunk itself alone, and Talk stays unlocked. The SIP username and password are never read or stored.
 
@@ -229,7 +236,7 @@ Talk's call queues only offer their members the first codec on the list. With th
 
 ## Tests
 
-The tests need Python 3.9 or later, but no gateway:
+The tests need Python 3.9 or later, but no gateway. Those for `deploy.ps1` are skipped where PowerShell isn't installed.
 
 ```sh
 python3 -m unittest discover tests

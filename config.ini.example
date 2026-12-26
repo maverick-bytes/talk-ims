@@ -32,6 +32,10 @@ group =
 extension =
 # Which number that is, if the trunk has several.
 phone_number =
+# Talk always adds the gateways of Ubiquiti's own phone service, and FreeSWITCH then tries to reach each of
+# them every 25 seconds and logs that it failed. "yes" removes these gateways, so that there is nothing to
+# reach and nothing to log. They are kept if Talk is signed up for that service.
+remove_unused_gateways = yes
 
 [audio]
 # Codecs for phones and for the provider, in order of preference. G722 is HD voice, PCMA and PCMU
