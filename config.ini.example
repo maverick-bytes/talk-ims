@@ -16,6 +16,10 @@ transport =
 # Only needed if the DHCP lease of the VoIP WAN does not contain them.
 dns_servers =
 search_domain =
+# Experimental, only for lines without a voice VLAN and without a login: the address of a box in your own
+# network that has the line and passes it on as SIP, with its SIP port if that is not 5060. For example
+# 192.168.1.50 or 192.168.1.50:5062. The rest of this section, except "trunk", and [network] are then not used.
+lan_box =
 
 [network]
 # Interface names on the gateway. The Internet WAN is only detected if it uses PPPoE. Otherwise,

@@ -77,12 +77,22 @@ class SettingsTest(unittest.TestCase):
         self.assertFalse(Settings("[audio]\ncodecs = PCMA, PCMU").hd_line)
         self.assertEqual(Settings("[audio]\ncodecs =").codecs, [])
 
+    def test_box_on_the_lan(self):
+        self.assertEqual(Settings().box, "")
+        self.assertEqual(Settings("[provider]\nlan_box = 192.168.1.50").box, "192.168.1.50:5060")
+        self.assertEqual(Settings("[provider]\nlan_box = 192.168.1.50:5062").box, "192.168.1.50:5062")
+
     def test_mistakes_are_reported(self):
         for text in (
             "proxy_ip = 172.20.0.1",
             "[provider]\nproxy_ip = proxy.example.net",
             "[provider]\nims_network = 172.20.0.0/40",
             "[provider]\ntransport = tls",
+            "[provider]\nlan_box = box.example.net",
+            "[provider]\nlan_box = 192.168.1.50:sip",
+            "[provider]\nlan_box = 192.168.1.50:70000",
+            "[provider]\nlan_box = 198.51.100.7",
+            "[provider]\nlan_box = 192.168.1.50\nproxy_ip = 172.20.0.1",
             "[talk]\ndialing_country = USA",
             "[talk]\ndialling_country = US",
             "[talk]\ngroup = A\nextension = 0001",
@@ -587,6 +597,110 @@ class GatewayTest(PatchedTest):
             guard.check()
             self.assertEqual(self.gateways, ["Myline.1"])
         talk_ims.log.assert_called_once_with("unused gateways removed: 192.0.2.129, 192.0.2.128, Talk")
+
+
+def message(*lines, body=""):
+    return "\r\n".join([*lines, "", body]).encode()
+
+
+class BoxRelayTest(unittest.TestCase):
+    """The box is 192.168.1.5, Talk's LAN address is 192.168.1.1, and its Internet address 198.51.100.7."""
+
+    def setUp(self):
+        self.relay = talk_ims.BoxRelay({"box": "192.168.1.5:5062", "lan": "192.168.1.1", "trunk_port": 6767})
+
+    def test_call_from_talk(self):
+        sent = message(
+            "INVITE sip:100@192.168.1.5:5062 SIP/2.0",
+            "v:SIP/2.0/UDP 198.51.100.7:6767;rport;branch=z9hG4bK1",
+            "f:<sip:0199@198.51.100.7>;tag=1",
+            "m:<sip:gw+isp.1@198.51.100.7:6767;transport=udp;gw=isp.1>",
+            "l:46",
+            body="o=- 1 1 IN IP4 198.51.100.7\r\nc=IN IP4 198.51.100.7\r\nm=audio 30000 RTP/AVP 0\r\n")
+        wanted = message(
+            "INVITE sip:100@192.168.1.5:5062 SIP/2.0",
+            "v:SIP/2.0/UDP 192.168.1.1:5060;rport;branch=z9hG4bK1",
+            "f:<sip:0199@192.168.1.1>;tag=1",
+            "m:<sip:gw+isp.1@192.168.1.1:5060;transport=udp;gw=isp.1>",
+            "l:75",
+            body="o=- 1 1 IN IP4 192.168.1.1\r\nc=IN IP4 192.168.1.1\r\nm=audio 30000 RTP/AVP 0\r\n")
+        self.assertEqual(self.relay.to_box(sent), wanted)
+        self.assertEqual(len(wanted.partition(b"\r\n\r\n")[2]), 75)
+
+    def test_call_from_the_box(self):
+        body = "c=IN IP4 192.168.1.5\r\n"
+        self.assertEqual(
+            self.relay.to_talk(message(
+                "INVITE sip:0199@192.168.1.1:5060 SIP/2.0",
+                "Via: SIP/2.0/UDP 192.168.1.5:5062;branch=z9hG4bK1",
+                "Contact: <sip:box@192.168.1.5:5062>",
+                "Record-Route: <sip:192.168.1.50>",
+                "Content-Length: 22",
+                body=body)),
+            message(
+                "INVITE sip:0199@192.168.1.1:6767 SIP/2.0",
+                "Via: SIP/2.0/UDP 127.0.0.50:5062;branch=z9hG4bK1",
+                "Contact: <sip:box@127.0.0.50:5062>",
+                "Record-Route: <sip:192.168.1.50>",
+                "Content-Length: 22",
+                body=body))  # Talk sends the sound to the box itself
+
+    def test_answers_find_their_way_back(self):
+        via = "Via: SIP/2.0/UDP 192.168.1.5:5062;branch=z9hG4bK1"
+        asked = self.relay.to_talk(message("OPTIONS sip:192.168.1.1 SIP/2.0", via))
+        returned = asked.split(b"\r\n")[1].decode() + ";received=127.0.0.50"
+        self.assertEqual(self.relay.to_box(message("SIP/2.0 200 OK", returned)),
+                         message("SIP/2.0 200 OK", via + ";received=192.168.1.5"))
+
+    def test_hold_and_other_data_stay_as_they_are(self):
+        for data in (message("INVITE sip:1@192.168.1.5 SIP/2.0", "l:18", body="c=IN IP4 0.0.0.0\r\n"),
+                     b"\r\n\r\n", b"\x00\xff\r\n\r\n\xfe"):
+            self.assertEqual(self.relay.to_box(data), data)
+            self.assertEqual(self.relay.to_talk(b"\xff\r\n\r\n" + data), b"\xff\r\n\r\n" + data)
+
+
+class BoxSettingsTest(PatchedTest):
+    STATE = {"box": "192.168.1.5:5062", "lan": "192.168.1.1", "trunk_port": 6767}
+
+    def test_trunk(self):
+        wanted = talk_ims.box_settings(1, "192.168.1.5:5062")
+        self.assertEqual(wanted["trunk", 1, "param", "proxy"], "192.168.1.5:5062")
+        self.assertEqual(wanted["trunk", 1, "param", "outbound-proxy"], "127.0.0.50:5062")
+        self.assertEqual(wanted["trunk", 1, "param", "register"], "false")
+        self.assertIn(("trunk", 1, "allow", "127.0.0.50/32"), wanted)
+
+    def test_forwarding(self):
+        rules, commands = set(), []
+
+        def run(*command, **options):
+            commands.append(command)
+            if command[0] != "iptables":
+                return 0, ""
+            action, rule = command[4], command[5:]
+            if action == "-C":
+                return int(rule not in rules), ""
+            (rules.add if action == "-I" else rules.remove)(rule)
+            return 0, ""
+
+        self.patch(run=run)
+        talk_ims.ensure_box_rules(self.STATE)
+        self.assertEqual(rules, set(talk_ims.box_rules(self.STATE)))
+        commands.clear()
+        talk_ims.ensure_box_rules(self.STATE)
+        self.assertEqual([command[4] for command in commands], ["-C", "-C"])
+        talk_ims.drop_box_rules(self.STATE)
+        self.assertEqual(rules, set())
+        commands.clear()
+        talk_ims.drop_box_rules({"box": ""})
+        talk_ims.drop_box_rules({})  # installed by a version that did not know about boxes
+        self.assertEqual(commands, [])
+
+    def test_static_port_in_words(self):
+        path = ("config", "nat_needs_static_port")
+        self.assertEqual(talk_ims.describe({}, path, None, True), "static signaling port: on")
+        self.assertEqual(talk_ims.describe({}, path, True, False), "static signaling port: off")
+        self.assertTrue(talk_ims.moves_trunk_port([(path, None, True)]))
+        self.assertFalse(talk_ims.moves_trunk_port([(("config", "dialing_country"), None, "FR")]))
 
 
 class VersionTest(unittest.TestCase):

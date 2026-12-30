@@ -12,6 +12,7 @@ import ipaddress
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import subprocess
@@ -25,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 from xml.sax.saxutils import quoteattr
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 HOME = "/data/talk-ims"
 STATE_PATH = HOME + "/state.json"
@@ -52,6 +53,15 @@ G722_LINE = '\n    <load module="mod_g722" path="%s"/>' % HOME
 # What Talk's FreeSWITCH can convert between. It also knows G.729, but can only pass that on.
 HD_CODECS = ("G722", "OPUS")
 CODECS = HD_CODECS + ("PCMA", "PCMU")
+
+# A provider's box on the LAN. FreeSWITCH only leaves its Internet address out of calls to loopback
+# addresses, so to FreeSWITCH the box has one of those. Boxes expect a phone system on port 5060, but that
+# is where Talk has its phones. What the box sends there goes to our port, and from there to Talk's port
+# for providers.
+BOX_ALIAS = "127.0.0.50"
+SIP_PORT = 5060
+RELAY_PORT = 3425
+TRUNK_PORT = 6767
 
 RULE_PRIORITY = "99"
 PROXY_NAMES = ("p-cscf", "pcscf", "proxy", "sbc")
@@ -87,6 +97,7 @@ DEFAULTS = {
         "transport": "",
         "dns_servers": "",
         "search_domain": "",
+        "lan_box": "",
     },
     "network": {"wan_interface": "auto", "voip_interface": "auto"},
     "talk": {
@@ -162,6 +173,7 @@ class Settings:
         self.transport = get("provider.transport", r"(?i:udp|tcp)", "udp or tcp").lower()
         self.dns_servers = get_addresses("provider.dns_servers")
         self.search_domains = split_list(get("provider.search_domain"))
+        self.box = get("provider.lan_box")
         self.wan = get("network.wan_interface", r"[\w.-]+", "an interface name")
         self.voip = get("network.voip_interface", r"[\w.-]+", "an interface name")
         self.country = get("talk.dialing_country", r"[A-Za-z]{2}", "a two-letter country code").upper()
@@ -178,6 +190,20 @@ class Settings:
             except ValueError as error:
                 raise SetupError("config.ini: provider.ims_network: %s" % error)
             self.network = re.sub(r"/32$", "", network)  # the way "ip rule" prints a single address
+        if self.box:
+            address, _, port = self.box.partition(":")
+            try:
+                port = int(port or SIP_PORT)
+                if not 0 < port < 65536:
+                    raise ValueError
+                self.box = "%s:%d" % (ipaddress.IPv4Address(address), port)
+            except ValueError:
+                raise SetupError("config.ini: provider.lan_box must be an IP address, with a port if needed, "
+                                 "such as 192.168.1.50:5062")
+            if not private_range(address):
+                raise SetupError("config.ini: provider.lan_box must be an address in your own network")
+            if self.proxies:
+                raise SetupError("config.ini: set provider.lan_box or provider.proxy_ip, not both")
         if self.group and self.extension:
             raise SetupError("config.ini: set talk.group or talk.extension, not both")
         if self.phone_number and not (self.group or self.extension):
@@ -241,7 +267,8 @@ select json_agg(json_build_array(path, value)) from (
     select json_build_array('number', did), to_jsonb(sip_gateway) from did_number
     union all
     select json_build_array('config', key), value from config, jsonb_each(data)
-        where key in ('install_region', 'dialing_country', 'audio_codec_list', 'gateway_proxy')
+        where key in ('install_region', 'dialing_country', 'audio_codec_list', 'gateway_proxy',
+                      'nat_needs_static_port', 'static_port')
     union all
     select json_build_array('user', id, key), value from "user", jsonb_each(
         jsonb_build_object('ext', ext, 'did', did, 'outbound_caller_id', outbound_caller_id))
@@ -379,6 +406,22 @@ def trunk_settings(trunk, realm, proxies, transport):
     return wanted
 
 
+def box_settings(trunk, box):
+    """What the trunk needs to reach a box on the LAN, which takes calls without a login."""
+    alias = "%s:%s" % (BOX_ALIAS, box.split(":")[1])
+    params = {
+        "proxy": box,
+        "register-proxy": alias,
+        "outbound-proxy": alias,
+        "register": "false",
+        "register-transport": "udp",
+        "caller-id-in-from": "true",
+    }
+    wanted = {("trunk", trunk, "param", key): value for key, value in params.items()}
+    wanted["trunk", trunk, "allow", BOX_ALIAS + "/32"] = True
+    return wanted
+
+
 def pick_number(talk, trunk, wanted):
     def digits(number):
         return re.sub(r"\D", "", number)
@@ -443,6 +486,8 @@ def describe(talk, path, old, new):
                   if path[0] == "group" and path[2:] == ("name",) and str(path[1]) == value]
         return "group %s" % groups[0] if groups else "own number" if value == "self" else value
 
+    if path[1] == "nat_needs_static_port":
+        return "static signaling port: %s" % ("on" if new else "off")
     if path[0] == "config":
         label = {"install_region": "region", "audio_codec_list": "codecs"}.get(path[1], "dialing country")
     elif path[2] == "param":
@@ -554,6 +599,61 @@ def ensure_rule(wan_ip, network, table):
 def forget_connections(wan_ip, network):
     """Connections the kernel tracked before a change keep their old route and never get an answer."""
     run("conntrack", "-D", "-s", wan_ip, "-d", network)
+
+
+def box_rules(state):
+    """Bring what the box sends to port 5060 to the relay, and let the relay answer from that port."""
+    address, port = state["box"].split(":")
+    ours = "%s:%d" % (state["lan"], RELAY_PORT)
+    return (
+        ("PREROUTING", "-s", address, "-d", state["lan"], "-p", "udp", "--sport", port,
+         "--dport", str(SIP_PORT), "-j", "DNAT", "--to-destination", ours),
+        ("POSTROUTING", "-s", state["lan"], "-d", address, "-p", "udp", "--sport", str(RELAY_PORT),
+         "-j", "SNAT", "--to-source", "%s:%d" % (state["lan"], SIP_PORT)),
+    )
+
+
+def has_rule(rule):
+    return run("iptables", "-w", "-t", "nat", "-C", *rule)[0] == 0
+
+
+def ensure_box_rules(state):
+    missing = [rule for rule in box_rules(state) if not has_rule(rule)]
+    for rule in missing:
+        run("iptables", "-w", "-t", "nat", "-I", *rule)
+    if missing:
+        forget_connections(state["lan"], state["box"].split(":")[0])
+        forget_connections(state["box"].split(":")[0], state["lan"])
+
+
+def drop_box_rules(state):
+    if state.get("box"):
+        for rule in filter(has_rule, box_rules(state)):
+            run("iptables", "-w", "-t", "nat", "-D", *rule)
+
+
+def answers_sip(box):
+    """Whether a SIP device answers when asked what it can do."""
+    address, port = box.split(":")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(1)
+        try:
+            sock.connect((address, int(port)))
+            here = "%s:%d" % sock.getsockname()
+            ident = os.urandom(8).hex()
+            for _ in range(3):
+                sock.send((
+                    "OPTIONS sip:{box} SIP/2.0\r\nVia: SIP/2.0/UDP {here};branch=z9hG4bK{ident};rport\r\n"
+                    "Max-Forwards: 70\r\nFrom: <sip:talk-ims@{here}>;tag={ident}\r\nTo: <sip:{box}>\r\n"
+                    "Call-ID: {ident}\r\nCSeq: 1 OPTIONS\r\nContact: <sip:talk-ims@{here}>\r\n"
+                    "Content-Length: 0\r\n\r\n").format(box=box, here=here, ident=ident).encode())
+                try:
+                    return sock.recv(4096).startswith(b"SIP/2.0 ")
+                except socket.timeout:
+                    pass
+        except OSError:
+            pass
+    return False
 
 
 def dns_query(name, ident):
@@ -676,6 +776,13 @@ def unused_gateways(talk):
 def gateway_state(gateway):
     match = re.search(r"^State\s+(\S+)", fs_cli("sofia status gateway " + gateway), re.MULTILINE)
     return match.group(1) if match else "unknown"
+
+
+def profile_address(profile):
+    """The address and port where FreeSWITCH takes calls from phones or from trunks."""
+    text = fs_cli("sofia status profile " + profile)
+    match = re.search(r"^BIND-URL\s+sip:\S*?@([\d.]+):(\d+)", text, re.MULTILINE)
+    return match.groups() if match else ("", "")
 
 
 def reload_gateway(gateway):
@@ -963,6 +1070,58 @@ class RouteWatcher:
         threading.Thread(target=register_again, args=(self.state["gateway"], stale), daemon=True).start()
 
 
+class BoxRelay:
+    """Passes SIP between Talk and the provider's box on the LAN. The sound doesn't come through here.
+
+    Talk tells providers its Internet address, where the box can't send anything. The relay puts the
+    LAN address in its place. It also replaces the addresses of both sides with its own, so that the
+    rest of the call comes this way too.
+    """
+
+    def __init__(self, state):
+        self.box, port = state["box"].split(":")
+        self.port, self.lan, self.trunk_port = int(port), state["lan"], int(state["trunk_port"])
+
+    @staticmethod
+    def replace(text, old, new):
+        """Replace an address, but not one that merely starts or ends like it."""
+        return re.sub(r"(?<![\d.])%s(?!\.?\d)" % re.escape(old), new, text)
+
+    def to_talk(self, message):
+        head, gap, body = message.decode("latin-1").partition("\r\n\r\n")
+        head = self.replace(head, self.box, BOX_ALIAS)
+        head = self.replace(head, "%s:%d" % (self.lan, SIP_PORT), "%s:%d" % (self.lan, self.trunk_port))
+        return (head + gap + body).encode("latin-1")
+
+    def to_box(self, message):
+        head, gap, body = message.decode("latin-1").partition("\r\n\r\n")
+        for address in set(re.findall(r"(?<![\d.])([\d.]+):%d(?!\d)" % self.trunk_port, head)):
+            if address not in (BOX_ALIAS, self.box):
+                head = self.replace(head, address, self.lan)
+        head = self.replace(head, BOX_ALIAS, self.box)
+        head = self.replace(head, "%s:%d" % (self.lan, self.trunk_port), "%s:%d" % (self.lan, SIP_PORT))
+        # 0.0.0.0 is an old way to put a call on hold.
+        body = re.sub(r"\bIN IP4 (?!0\.0\.0\.0\b)[\d.]+", "IN IP4 " + self.lan, body)
+        head = re.sub(r"(?im)^(content-length|l)([ \t]*:[ \t]*)\d+", r"\g<1>\g<2>%d" % len(body), head)
+        return (head + gap + body).encode("latin-1")
+
+    def run(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as inside, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as outside:
+            inside.bind((BOX_ALIAS, self.port))
+            outside.bind((self.lan, RELAY_PORT))
+            while True:
+                for sock in select.select([inside, outside], [], [])[0]:
+                    message, sender = sock.recvfrom(65535)
+                    try:
+                        if sock is inside and sender == (self.lan, self.trunk_port):
+                            outside.sendto(self.to_box(message), (self.box, self.port))
+                        elif sock is outside and sender[0] == self.box:
+                            inside.sendto(self.to_talk(message), (self.lan, self.trunk_port))
+                    except OSError:
+                        pass  # The box or FreeSWITCH is away. Whoever sent this tries again.
+
+
 class LineSwitcher:
     """Switches calls on the provider's line from G.711 to an HD codec.
 
@@ -1121,6 +1280,9 @@ def cmd_watch(args):
     state = installed_state()
     if state["hd_line"]:
         threading.Thread(target=repeat, args=(LineSwitcher(state).check, 2), daemon=True).start()
+    if state.get("box"):
+        threading.Thread(target=repeat, args=(BoxRelay(state).run, 5), daemon=True).start()
+        repeat(lambda: ensure_box_rules(state), 5)
     repeat(RouteWatcher(state).check, 5)
 
 
@@ -1201,8 +1363,7 @@ def start_helper():
 Plan = namedtuple("Plan", "links proxies state writes summary module g722_problem")
 
 
-def make_plan(settings, ignore_mac_check):
-    """Work out everything an install would do, without doing any of it."""
+def checked_links(settings, ignore_mac_check):
     links = find_links(settings.wan, settings.voip)
     if not links.wan_ip:
         raise SetupError("cannot tell which interface is the Internet WAN. Set network.wan_interface.")
@@ -1216,6 +1377,17 @@ def make_plan(settings, ignore_mac_check):
         raise SetupError(
             "the VoIP WAN (%s) has the same MAC address as %s. Give it one of its own in UniFi's Internet "
             "settings; the README explains why." % (links.voip, ", ".join(twins)))
+    return links
+
+
+def make_plan(settings, ignore_mac_check):
+    """Work out everything an install would do, without doing any of it."""
+    links = Links("", "", "", "", "") if settings.box else checked_links(settings, ignore_mac_check)
+    lan = profile_address(PHONE_PROFILE)[0]
+    if settings.box and not lan:
+        raise SetupError("FreeSWITCH does not say where it takes calls from phones. Is UniFi Talk running?")
+    if settings.box and settings.box.split(":")[0] == lan:
+        raise SetupError("provider.lan_box is the address of this gateway. It has to be that of the box.")
     if settings.shortcodes and dialplan_source() == "unknown":
         raise SetupError("cannot find Talk's dialplan address in %s, so short codes will not work with "
                          "this version of Talk. Set shortcodes.enabled to no." % XML_CURL)
@@ -1224,16 +1396,21 @@ def make_plan(settings, ignore_mac_check):
     current = read_talk()
     clean = undo(current, load_state().get("changes", []))
     trunk, name = pick_trunk(clean, settings.trunk)
-    realm = settings.realm or clean.get(("trunk", trunk, "param", "realm")) or name
-    proxies = dict.fromkeys(settings.proxies, "config.ini") or discover_proxies(settings, links, realm)
-    if not proxies:
-        raise SetupError("the provider's DNS does not know the proxy. Set provider.proxy_ip.")
-    network = settings.network or private_range(next(iter(proxies)))
-    if not network:
-        raise SetupError("cannot tell which network the provider uses. Set provider.ims_network.")
-
-    guarded = trunk_settings(trunk, realm, list(proxies), settings.transport)
+    if settings.box:
+        proxies, network, guarded = {settings.box: "config.ini"}, "", box_settings(trunk, settings.box)
+    else:
+        realm = settings.realm or clean.get(("trunk", trunk, "param", "realm")) or name
+        proxies = dict.fromkeys(settings.proxies, "config.ini") or discover_proxies(settings, links, realm)
+        if not proxies:
+            raise SetupError("the provider's DNS does not know the proxy. Set provider.proxy_ip.")
+        network = settings.network or private_range(next(iter(proxies)))
+        if not network:
+            raise SetupError("cannot tell which network the provider uses. Set provider.ims_network.")
+        guarded = trunk_settings(trunk, realm, list(proxies), settings.transport)
     target = {**clean, **guarded}
+    if settings.box:
+        # Talk then takes calls from providers at its LAN address and always at the same port.
+        target[("config", "nat_needs_static_port")] = True
     if settings.country:
         # Talk ignores the dialing country unless its region is "other".
         target[("config", "install_region")] = "other"
@@ -1252,10 +1429,13 @@ def make_plan(settings, ignore_mac_check):
         "network": network,
         "wan": links.wan,
         "voip": links.voip,
+        "box": settings.box,
+        "lan": lan,
+        "trunk_port": clean.get(("config", "static_port")) or TRUNK_PORT,
         "pattern": settings.pattern if settings.shortcodes else "",
         "codecs": ",".join(settings.codecs),
         "g722": "G722" in settings.codecs,
-        "hd_line": settings.hd_line,
+        "hd_line": settings.hd_line and not settings.box,  # nobody knows how such boxes take the question
         "remove_gateways": settings.remove_gateways,
         "guarded": guarded,
         "changes": changes_between(clean, target),
@@ -1273,20 +1453,34 @@ def is_installed(source, target):
     return os.path.exists(target) and filecmp.cmp(source, target, shallow=False)
 
 
+def moves_trunk_port(changes):
+    """Whether these changes move the port where Talk takes calls from providers."""
+    return any(path == ("config", "nat_needs_static_port") for path, _, _ in changes)
+
+
 def print_table(rows):
     width = max(len(label) for label, _ in rows)
     for label, value in rows:
         print("%s  %s" % (label.ljust(width), value))
 
 
+def box_rows(state):
+    return (
+        ("LAN box", "%s, %s" % (state["box"], "answers" if answers_sip(state["box"]) else "no answer")),
+        ("Phone system", "%s:%d, as the box has to know it" % (state["lan"], SIP_PORT)),
+    )
+
+
 def print_plan(plan):
     links, state = plan.links, plan.state
     print_table([
         ("Trunk", state["trunk"]),
-        ("Proxy", ", ".join("%s (%s)" % item for item in plan.proxies.items())),
-        ("Internet", "%s, %s" % (links.wan, links.wan_ip)),
-        ("VoIP WAN", "%s, %s" % (links.voip, links.voip_ip)),
-        ("Route", "to %s through the VoIP WAN (table %s)" % (state["network"], links.table)),
+        *(box_rows(state) if state["box"] else (
+            ("Proxy", ", ".join("%s (%s)" % item for item in plan.proxies.items())),
+            ("Internet", "%s, %s" % (links.wan, links.wan_ip)),
+            ("VoIP WAN", "%s, %s" % (links.voip, links.voip_ip)),
+            ("Route", "to %s through the VoIP WAN (table %s)" % (state["network"], links.table)),
+        )),
         ("Codecs", state["codecs"].replace(",", ", ") or "the way Talk has them"),
         ("Short codes", "numbers matching %s" % state["pattern"] if state["pattern"] else "off"),
     ])
@@ -1297,7 +1491,8 @@ def print_plan(plan):
         print("\nG.722 is left out: %s." % plan.g722_problem)
     g722 = state["g722"] and not plan.g722_problem
     new_module = g722 and not is_installed(plan.module, G722_PATH)
-    if new_module or not freeswitch_is_set_up(bool(state["pattern"]), g722):
+    if (new_module or moves_trunk_port(plan.writes)
+            or not freeswitch_is_set_up(bool(state["pattern"]), g722)):
         print("\nFreeSWITCH has to restart. Phones are offline for up to a minute.")
 
 
@@ -1315,6 +1510,7 @@ def cmd_install(args):
     if previous:
         run("systemctl", "stop", "talk-ims-watch.service", "talk-ims-guard.service")
         drop_rules(previous["network"])
+        drop_box_rules(previous)
 
     # The way back is saved before anything is changed.
     save_state(state)
@@ -1326,11 +1522,12 @@ def cmd_install(args):
             # Not overwritten in place, because FreeSWITCH crashes if its loaded module changes.
             shutil.copyfile(source, target + ".new")
             os.replace(target + ".new", target)
-    ensure_rule(links.wan_ip, state["network"], links.table)
-    forget_connections(links.wan_ip, state["network"])
+    if not state["box"]:
+        ensure_rule(links.wan_ip, state["network"], links.table)
+        forget_connections(links.wan_ip, state["network"])
 
     helper = bool(state["pattern"]) and start_helper()
-    restarting = new_module or not freeswitch_is_set_up(helper, g722)
+    restarting = new_module or moves_trunk_port(plan.writes) or not freeswitch_is_set_up(helper, g722)
     if restarting and not set_up_freeswitch(helper, g722):
         print("FreeSWITCH does not start with short codes and G.722, so both are left out.")
         state.update(pattern="", g722=False, hd_line=False)
@@ -1345,7 +1542,9 @@ def cmd_install(args):
     start_service("talk-ims-watch")
     start_service("talk-ims-guard")
 
-    if not wait_for_registration(state["gateway"], 90):
+    if state["box"]:
+        time.sleep(5)  # for the services
+    elif not wait_for_registration(state["gateway"], 90):
         print("The trunk has not registered yet. Check its username and password in Talk.")
     print()
     cmd_status(args)
@@ -1356,16 +1555,18 @@ def cmd_uninstall(args):
     require_idle_line()
     remove_service("talk-ims-watch")
     remove_service("talk-ims-guard")
-    problem, kept = None, False
+    problem, kept, restored = None, False, []
     try:
         current = read_talk()
-        restored = undo(current, state["changes"])
-        write_talk(changes_between(current, restored))
-        kept = any(restored.get(path) != old for path, old, _ in state["changes"])
+        target = undo(current, state["changes"])
+        restored = changes_between(current, target)
+        write_talk(restored)
+        kept = any(target.get(path) != old for path, old, _ in state["changes"])
     except SetupError as error:
         problem = error
     drop_rules(state["network"])
-    if freeswitch_is_set_up(False, False):
+    drop_box_rules(state)
+    if freeswitch_is_set_up(False, False) and not moves_trunk_port(restored):
         reload_settings(state["gateway"])
     else:
         set_up_freeswitch(False, False)
@@ -1396,11 +1597,38 @@ def installed_version(state):
     return version if version == VERSION else "%s, but this copy of the script is %s" % (version, VERSION)
 
 
-def cmd_status(args):
-    state = installed_state()
+def ims_status(state):
     links = find_links(state["wan"], state["voip"])
     registration = gateway_state(state["gateway"])
     twins = shared_mac(links.voip)
+    return (
+        ("Trunk", "%s, %s" % (state["trunk"], "registered" if registration == "REGED" else
+                              "not registered (%s)" % registration)),
+        ("Proxy", ", ".join(state["proxies"])),
+        ("Internet", "%s, %s" % (links.wan, links.wan_ip or "no address")),
+        ("VoIP WAN", "%s, %s" % (links.voip, links.voip_ip or "no address")),
+        ("MAC address", "shared with %s, see the README" % ", ".join(twins) if twins else "ok"),
+        ("Route", " ".join(only(our_rules(state["network"])) or ["missing"])),
+    )
+
+
+def box_status(state):
+    address = profile_address(TRUNK_PROFILE)
+    if gateway_state(state["gateway"]) == "unknown":
+        trunk = "FreeSWITCH does not have it"
+    elif address != (state["lan"], str(state["trunk_port"])):
+        trunk = "not reachable for the box. Is Static Signaling Port on in Talk?"
+    else:
+        trunk = "ready, without a login"
+    return (
+        ("Trunk", "%s, %s" % (state["trunk"], trunk)),
+        *box_rows(state),
+        ("Forwarding", "ok" if all(map(has_rule, box_rules(state))) else "missing"),
+    )
+
+
+def cmd_status(args):
+    state = installed_state()
     source = dialplan_source()
     try:
         unused = len(unused_gateways(read_talk())) or "none"
@@ -1412,13 +1640,7 @@ def cmd_status(args):
     print_table([
         ("Version", installed_version(state)),
         ("Installed", state["installed"]),
-        ("Trunk", "%s, %s" % (state["trunk"], "registered" if registration == "REGED" else
-                              "not registered (%s)" % registration)),
-        ("Proxy", ", ".join(state["proxies"])),
-        ("Internet", "%s, %s" % (links.wan, links.wan_ip or "no address")),
-        ("VoIP WAN", "%s, %s" % (links.voip, links.voip_ip or "no address")),
-        ("MAC address", "shared with %s, see the README" % ", ".join(twins) if twins else "ok"),
-        ("Route", " ".join(only(our_rules(state["network"])) or ["missing"])),
+        *(box_status(state) if state.get("box") else ims_status(state)),
         ("Codecs", state["codecs"].replace(",", ", ") or "the way Talk has them"),
         ("HD voice", hd_voice(state)),
         ("Short codes", "off" if not state["pattern"] else "on" if source == "helper" else "not active"),
@@ -1459,6 +1681,8 @@ def cmd_proxy(args):
 
 def cmd_discover(args):
     settings = load_settings(args.config) if os.path.exists(args.config) else Settings()
+    if settings.box:
+        raise SetupError("with provider.lan_box there is no proxy to look for")
     links = find_links(settings.wan, settings.voip)
     if not links.voip_ip:
         raise SetupError("cannot find the VoIP WAN. Check in UniFi that it is up and has an address.")

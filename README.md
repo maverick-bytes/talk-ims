@@ -17,6 +17,7 @@ talk-ims lifts these limits. It lets you use Talk with a local account, in any c
 - [x] Keeps working after reboots, new IP addresses, edits to the trunk in Talk, and Talk updates
 - [x] Shows every change before making it, and puts Talk's settings back when you uninstall it
 - [x] Never reads or stores your SIP password
+- [x] Experimental: connects lines that come out of a [box in your network](#lines-from-a-box-in-your-network) instead of a voice VLAN
 
 > [!WARNING]
 > This is an unofficial tool. It edits Talk's database and FreeSWITCH configuration directly, which Ubiquiti doesn't support and any update can break. Download a backup of your console before you start, and don't make this your only way to call emergency services.
@@ -26,6 +27,8 @@ talk-ims lifts these limits. It lets you use Talk with a local account, in any c
 - A UniFi gateway that can run UniFi Talk, with SSH enabled. talk-ims was developed on UniFi Network 11.1 and UniFi Talk 5.4.
 - An ISP that delivers voice on its own VLAN and assigns an address there by DHCP.
 - The SIP username, password and domain of your line. Some ISPs only give them out on request, others not at all.
+
+If your line comes out of a box or a telephone socket instead, see [Lines from a box in your network](#lines-from-a-box-in-your-network).
 
 ## Commands
 
@@ -169,6 +172,33 @@ Opus is off by default because Talk has a single codec list. Whatever is on it i
 ### Other codecs
 
 G.729 isn't available, although many ISPs offer it. Talk's FreeSWITCH can pass it on but not convert it, so calls would fail whenever the other end uses something else.
+
+## Lines from a box in your network
+
+> [!NOTE]
+> This is experimental. It has only been tested with a simulated box, not with the devices named here. If you try it, please open an issue and say how it went.
+
+Some lines have no voice VLAN and no login. The provider puts a box at your site, and your phone system talks to that box in your own network. Spectrum's SIP trunks in the USA are an example.
+
+If your ISP only gives you a telephone socket, there is no SIP that Talk could use. An adapter with an **FXO** port, such as the Grandstream HT813, plugs into that socket and turns it into such a box. Adapters with only FXS ports are for connecting phones and don't help.
+
+1. Give the box a fixed address in the same network as the gateway's own LAN address, where your Talk phones register.
+2. In UniFi Talk, add the line as a third-party SIP provider with your phone number. If it insists on a username and password, anything will do. Use the address of the box as the proxy and as the IP address range.
+3. In `config.ini`, enter the address of the box, with its SIP port if that isn't 5060. For the line port of an HT813 it is normally 5062:
+
+   ```ini
+   [provider]
+   lan_box = 192.168.1.50:5062
+   ```
+
+4. Run `check` and `install` as described above. Skip step 1 of the installation, because there is no voice VLAN.
+5. In the box, enter the LAN address of the gateway as the phone system, with port 5060 and UDP. `check` and `status` show the exact address. An adapter also wants to know which number to send incoming calls to: your phone number, the way it is written in Talk.
+
+`status` tells you whether the box answers. If calls go out with a wrong number, look at how the box expects numbers, for example without the country code, and at the number format of the provider in Talk.
+
+Boxes that want a username and password, such as a FRITZ!Box, shouldn't need this, because Talk can log in to them like to any other provider.
+
+What it does behind the scenes: Talk takes calls from phones on port 5060, where these boxes expect the phone system, and it tells every provider to answer to its Internet address, where a box in your network doesn't reach it. So `install` turns on Talk's static signaling port, and `talk-ims-watch` passes the call setup on between the box and Talk and puts the right addresses in. Two `iptables` rules bring it what the box sends to port 5060. Your phones aren't affected, the sound goes directly between Talk and the box, and `uninstall` reverses all of it. The line isn't asked for HD voice.
 
 ## How it works
 
